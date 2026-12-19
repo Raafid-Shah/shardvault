@@ -432,3 +432,50 @@ func TestENOSPCMapping(t *testing.T) {
 		}
 	})
 }
+
+func TestPutRepairOverwritesCorruptChunk(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewDiskStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewDiskStore failed: %v", err)
+	}
+
+	payload := []byte("authentic-chunk-bytes-for-repair")
+	hash := sha512Hex(payload)
+	ctx := context.Background()
+
+	if err := store.Put(ctx, hash, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("initial Put failed: %v", err)
+	}
+
+	// Simulate 1-byte bit-rot on disk.
+	corrupt := append([]byte(nil), payload...)
+	corrupt[0] ^= 0xFF
+	if err := os.WriteFile(store.chunkPath(hash), corrupt, 0o644); err != nil {
+		t.Fatalf("simulate bit-rot write failed: %v", err)
+	}
+
+	// PutRepair must bypass dedup and atomically restore valid bytes.
+	if err := store.PutRepair(ctx, hash, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("PutRepair failed: %v", err)
+	}
+
+	rc, err := store.Get(ctx, hash)
+	if err != nil {
+		t.Fatalf("Get after PutRepair failed: %v", err)
+	}
+	defer rc.Close()
+
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("PutRepair did not restore valid bytes: got %q, want %q", got, payload)
+	}
+
+	// PutRepair must still reject mismatched bytes without destroying existing file.
+	if err := store.PutRepair(ctx, hash, bytes.NewReader([]byte("bad-repair"))); !errors.Is(err, ErrHashMismatch) {
+		t.Fatalf("expected ErrHashMismatch for invalid PutRepair, got %v", err)
+	}
+}

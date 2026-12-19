@@ -59,6 +59,16 @@ func NewDiskStore(baseDir string) (*DiskStore, error) {
 // Data is streamed simultaneously to a unique temporary file in the destination directory and a
 // SHA-512 hasher; the file is synced and atomically renamed only after the digest matches.
 func (s *DiskStore) Put(ctx context.Context, expectedHash string, r io.Reader) error {
+	return s.put(ctx, expectedHash, r, false)
+}
+
+// PutRepair atomically overwrites an existing chunk path after verifying that the
+// streamed bytes match expectedHash. Used by read-repair to heal on-disk bit-rot.
+func (s *DiskStore) PutRepair(ctx context.Context, expectedHash string, r io.Reader) error {
+	return s.put(ctx, expectedHash, r, true)
+}
+
+func (s *DiskStore) put(ctx context.Context, expectedHash string, r io.Reader, overwrite bool) error {
 	if !isValidHash(expectedHash) {
 		return fmt.Errorf("%w: %q", ErrInvalidHash, expectedHash)
 	}
@@ -68,11 +78,13 @@ func (s *DiskStore) Put(ctx context.Context, expectedHash string, r io.Reader) e
 
 	targetPath := s.chunkPath(expectedHash)
 
-	// Short-circuit deduplication: content-addressed chunks are immutable.
-	if _, err := os.Stat(targetPath); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return mapStorageError(err)
+	if !overwrite {
+		// Short-circuit deduplication: content-addressed chunks are immutable.
+		if _, err := os.Stat(targetPath); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return mapStorageError(err)
+		}
 	}
 
 	dir := filepath.Dir(targetPath)
