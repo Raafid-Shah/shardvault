@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/Raafid-Shah/shardvault/internal/crypto"
 	"github.com/Raafid-Shah/shardvault/internal/storage"
 )
 
@@ -30,11 +32,11 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	addr := flag.String("addr", envOrDefault("SHARDVAULT_ADDR", defaultAddr), "HTTP listen address")
-	dataDir := flag.String("data-dir", envOrDefault("SHARDVAULT_DATA_DIR", defaultDataDir), "base directory for chunk storage")
-	tlsCA := flag.String("tls-ca", envOrDefault("SHARDVAULT_TLS_CA", ""), "path to CA certificate for mTLS (wired by Integrator)")
-	tlsCert := flag.String("tls-cert", envOrDefault("SHARDVAULT_TLS_CERT", ""), "path to node TLS certificate for mTLS (wired by Integrator)")
-	tlsKey := flag.String("tls-key", envOrDefault("SHARDVAULT_TLS_KEY", ""), "path to node TLS private key for mTLS (wired by Integrator)")
+	addr := flag.String("addr", envOrDefault("LISTEN_ADDR", defaultAddr), "HTTP listen address")
+	dataDir := flag.String("data-dir", envOrDefault("DATA_DIR", defaultDataDir), "base directory for chunk storage")
+	tlsCA := flag.String("tls-ca", envOrDefault("CA_CERT", ""), "path to CA certificate for mTLS")
+	tlsCert := flag.String("tls-cert", envOrDefault("SERVER_CERT", ""), "path to node TLS certificate for mTLS")
+	tlsKey := flag.String("tls-key", envOrDefault("SERVER_KEY", ""), "path to node TLS private key for mTLS")
 	flag.Parse()
 
 	store, err := storage.NewDiskStore(*dataDir)
@@ -45,21 +47,29 @@ func main() {
 
 	mux := newMux(store, logger)
 
-	// TODO(integrator): After merging internal/crypto, wire hybrid PQ-mTLS here:
-	//   tlsConfig, err := crypto.NewServerTLSConfig(*tlsCA, *tlsCert, *tlsKey)
-	//   if err != nil { ... }
-	//   Assign server.TLSConfig = tlsConfig, log negotiated TLS version/curve
-	//   (e.g., via tls.CurveID / ConnState after handshake), and call
-	//   server.ListenAndServeTLS("", "") instead of server.ListenAndServe().
 	var tlsConfig *tls.Config
-	if *tlsCA != "" || *tlsCert != "" || *tlsKey != "" {
-		logger.Warn("mTLS flags provided before internal/crypto integration; starting without TLS",
-			"tls_ca", *tlsCA, "tls_cert", *tlsCert, "tls_key", *tlsKey)
+	hasAnyTLS := *tlsCA != "" || *tlsCert != "" || *tlsKey != ""
+	hasAllTLS := *tlsCA != "" && *tlsCert != "" && *tlsKey != ""
+	if hasAnyTLS && !hasAllTLS {
+		logger.Error("incomplete mTLS configuration: tls-ca, tls-cert, and tls-key must all be set",
+			"tls_ca", *tlsCA,
+			"tls_cert", *tlsCert,
+			"tls_key", *tlsKey,
+		)
+		os.Exit(1)
+	}
+	if hasAllTLS {
+		var err error
+		tlsConfig, err = crypto.NewServerTLSConfig(*tlsCA, *tlsCert, *tlsKey)
+		if err != nil {
+			logger.Error("failed to initialize PQ-mTLS config", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           logTLSHandshakeOnce(mux, logger),
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
@@ -114,28 +124,56 @@ func newMux(store *storage.DiskStore, logger *slog.Logger) *http.ServeMux {
 	return mux
 }
 
+func logTLSHandshakeOnce(next http.Handler, logger *slog.Logger) http.Handler {
+	var logged atomic.Bool
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && logged.CompareAndSwap(false, true) {
+			logger.Info("accepted inter-node PQ-TLS session",
+				"tls_version", tls.VersionName(r.TLS.Version),
+				"cipher_suite", tls.CipherSuiteName(r.TLS.CipherSuite),
+				"curve_id", r.TLS.CurveID.String(),
+				"negotiated_protocol", r.TLS.NegotiatedProtocol,
+			)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func handlePutChunk(store *storage.DiskStore, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		hash := r.PathValue("sha512")
+		repair := r.URL.Query().Get("repair") == "1"
 
-		existed, err := store.Exists(hash)
+		if !repair {
+			existed, err := store.Exists(hash)
+			if err != nil {
+				writeStorageError(w, logger, "put_chunk_exists", hash, err)
+				return
+			}
+			if existed {
+				// Short-circuit disk write on dedup; drain bounded bytes to preserve keep-alive connections.
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxDedupDrainBytes))
+				writeJSON(w, http.StatusOK, map[string]string{"status": "exists", "hash": hash})
+				return
+			}
+		}
+
+		var err error
+		if repair {
+			err = store.PutRepair(r.Context(), hash, r.Body)
+		} else {
+			err = store.Put(r.Context(), hash, r.Body)
+		}
 		if err != nil {
-			writeStorageError(w, logger, "put_chunk_exists", hash, err)
-			return
-		}
-		if existed {
-			// Short-circuit disk write on dedup; drain bounded bytes to preserve keep-alive connections.
-			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxDedupDrainBytes))
-			writeJSON(w, http.StatusOK, map[string]string{"status": "exists", "hash": hash})
-			return
-		}
-
-		if err := store.Put(r.Context(), hash, r.Body); err != nil {
 			writeStorageError(w, logger, "put_chunk", hash, err)
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]string{"status": "created", "hash": hash})
+		status := "created"
+		if repair {
+			status = "repaired"
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"status": status, "hash": hash})
 	}
 }
 
