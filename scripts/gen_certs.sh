@@ -70,7 +70,9 @@ EOF
     -extfile "${EXT}" \
     -out "${CERT}"
 
-  chmod 600 "${KEY}"
+  # Leaf keys are read-only bind-mounted into non-root Alpine containers (USER shardvault).
+  # In production, inject keys via a secrets manager or UID-matched volume instead of 0644.
+  chmod 644 "${KEY}"
   chmod 644 "${CERT}"
 done
 

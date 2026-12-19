@@ -1,0 +1,97 @@
+services:
+  node-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.node
+    container_name: shardvault-node-1
+    environment:
+      LISTEN_ADDR: ":8443"
+      DATA_DIR: "/data"
+      CA_CERT: "/certs/ca.crt"
+      SERVER_CERT: "/certs/node-1.crt"
+      SERVER_KEY: "/certs/node-1.key"
+    volumes:
+      - ./certs:/certs:ro
+      - node1_data:/data
+    networks:
+      - shardvault-net
+    restart: unless-stopped
+
+  node-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.node
+    container_name: shardvault-node-2
+    environment:
+      LISTEN_ADDR: ":8443"
+      DATA_DIR: "/data"
+      CA_CERT: "/certs/ca.crt"
+      SERVER_CERT: "/certs/node-2.crt"
+      SERVER_KEY: "/certs/node-2.key"
+    volumes:
+      - ./certs:/certs:ro
+      - node2_data:/data
+    networks:
+      - shardvault-net
+    restart: unless-stopped
+
+  node-3:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.node
+    container_name: shardvault-node-3
+    environment:
+      LISTEN_ADDR: ":8443"
+      DATA_DIR: "/data"
+      CA_CERT: "/certs/ca.crt"
+      SERVER_CERT: "/certs/node-3.crt"
+      SERVER_KEY: "/certs/node-3.key"
+    volumes:
+      - ./certs:/certs:ro
+      - node3_data:/data
+    networks:
+      - shardvault-net
+    restart: unless-stopped
+
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.coordinator
+    container_name: shardvault-coordinator
+    depends_on:
+      - node-1
+      - node-2
+      - node-3
+    environment:
+      LISTEN_ADDR: ":8080"
+      ADMIN_ADDR: ":6060"
+      DATA_DIR: "/data"
+      KEY_DIR: "/data/keys"
+      NODES: "node-1:8443,node-2:8443,node-3:8443"
+      CA_CERT: "/certs/ca.crt"
+      CLIENT_CERT: "/certs/coordinator.crt"
+      CLIENT_KEY: "/certs/coordinator.key"
+      VNODES: "64"
+      REPLICA_COUNT: "3"
+      WRITE_QUORUM: "2"
+      HEALTH_INTERVAL: "2s"
+      HEALTH_FAILURES: "3"
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:6060:6060"
+    volumes:
+      - ./certs:/certs:ro
+      - coord_data:/data
+    networks:
+      - shardvault-net
+    restart: unless-stopped
+
+networks:
+  shardvault-net:
+    driver: bridge
+
+volumes:
+  coord_data:
+  node1_data:
+  node2_data:
+  node3_data:
